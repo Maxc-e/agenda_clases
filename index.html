@@ -1,0 +1,1581 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClasesPro · Alumnos, pagos, horarios y recuperaciones</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+  <style>
+    body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .scroll-thin::-webkit-scrollbar { height: 6px; }
+    .scroll-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased">
+<div id="root"></div>
+
+<script type="text/babel">
+/* ==========================================================
+   CONFIGURACIÓN DE FIREBASE (Cloud Firestore · plan gratuito Spark)
+   1. Crea un proyecto en https://console.firebase.google.com
+   2. Compilación > Firestore Database > Crear base de datos (modo de prueba, región cercana).
+   3. Configuración del proyecto (engranaje) > Tus apps > ícono </> > registra una app web.
+
+   4. Si cambias de proyecto, reemplaza los valores de firebaseConfig por los de tu consola.
+   5. En Firestore > Reglas, para uso personal puedes usar el modo de prueba. Cualquiera con
+      la URL del proyecto podría leer o escribir, así que no compartas la app.
+   Sin credenciales válidas, la app sigue funcionando solo en este navegador.
+========================================================== */
+const firebaseConfig = {
+  apiKey: "AIzaSyAmmndxGUeSFuU03DvRb0eyi1TfkJPyIrU",
+  authDomain: "agenda-clasespro.firebaseapp.com",
+  projectId: "agenda-clasespro",
+  storageBucket: "agenda-clasespro.firebasestorage.app",
+  messagingSenderId: "1005142292507",
+  appId: "1:1005142292507:web:c3f3331d6828f8a0f8e0be"
+};
+const FIREBASE_LISTO = !!firebaseConfig.projectId && !firebaseConfig.projectId.startsWith("PEGA_AQUI");
+
+const { useState, useEffect, useRef } = React;
+
+// Documento en la nube con todo el estado (alumnos, pagos, clases, ausencias y recuperaciones)
+const NUBE_COL = "clasespro";
+const NUBE_DOC = "principal";
+let db = null;
+try {
+  if (FIREBASE_LISTO && window.firebase) {
+    if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+    db = firebase.firestore();
+  }
+} catch (e) { console.error("Firebase no se pudo iniciar:", e); db = null; }
+
+/* ============ Constantes ============ */
+const DIAS = ["Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo"];
+const DIAS_CORTOS = ["Lun","Mar","Mié","Jue","Vie","Sáb","Dom"];
+const HORAS = Array.from({ length: 14 }, (_, i) => i + 8); // 08:00 – 21:00
+const MESES = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+const DIA_VENCIMIENTO = 5;
+const MAX_REC = 2;        // recuperaciones base por alumno y mes
+const CUPO_REGULAR = 5;   // alumnos regulares por turno
+const CUPO_MAXIMO = 6;    // 5 regulares + 1 extra
+// Feriados internacionales (MM-DD) que no cuentan como días laborales. Puedes agregar más.
+const FERIADOS = ["01-01", "05-01", "12-25"];
+const STORAGE_KEY = "clasespro-v2";
+const MAX_HIST = 15;      // pasos que guarda el historial de "Deshacer"
+const MATERIA_MIXTA = "Pilates/Reeducación";
+const ACTIVIDADES = ["Pilates", "Reeducación"];            // actividad de cada turno
+const MATERIAS = [...ACTIVIDADES, MATERIA_MIXTA];          // opciones del selector de materia
+const LEGACY_KEY = "clasespro-v1";
+const BORR_KEY = "clasespro-borrador";
+const COLORES = [
+  "bg-indigo-100 border-indigo-300 text-indigo-800",
+  "bg-emerald-100 border-emerald-300 text-emerald-800",
+  "bg-rose-100 border-rose-300 text-rose-800",
+  "bg-amber-100 border-amber-300 text-amber-800",
+  "bg-sky-100 border-sky-300 text-sky-800",
+  "bg-fuchsia-100 border-fuchsia-300 text-fuchsia-800",
+];
+const ESTADOS = {
+  pagado:    { label: "Pagado",    badge: "bg-emerald-100 text-emerald-700", dot: "bg-emerald-500" },
+  pendiente: { label: "Pendiente", badge: "bg-amber-100 text-amber-700",     dot: "bg-amber-400" },
+  atrasado:  { label: "Atrasado",  badge: "bg-rose-100 text-rose-700",       dot: "bg-rose-500" },
+};
+const ESTADO_CLASE = {
+  programada: { label: "Programada", cls: "bg-slate-100 text-slate-600" },
+  asistio:    { label: "Asistió",    cls: "bg-emerald-100 text-emerald-700" },
+  ausente:    { label: "Ausente",    cls: "bg-rose-100 text-rose-700" },
+};
+const AVISO_CLS = {
+  ok: "bg-emerald-50 text-emerald-700",
+  info: "bg-slate-50 text-slate-600",
+  warn: "bg-amber-50 text-amber-700",
+  error: "bg-rose-50 text-rose-700",
+};
+const selectCls = "w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400";
+const inputCls = "w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-400 transition";
+
+/* ============ Utilidades de fecha y formato ============ */
+const uid = () => Math.random().toString(36).slice(2, 10);
+// Texto sin tildes ni mayúsculas, para buscar por nombre
+const normTxt = t => (t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const pad = n => String(n).padStart(2, "0");
+const fk = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseF = s => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const diaSemana = s => (parseF(s).getDay() + 6) % 7; // 0 = lunes
+const mesDeFecha = s => s.slice(0, 7);
+const hoyK = () => fk(new Date());
+const mesKey = (offset = 0) => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + offset); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
+const shiftMes = (k, n) => { const [y, m] = k.split("-").map(Number); const d = new Date(y, m - 1 + n, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
+const mesIdx = k => { const [y, m] = k.split("-").map(Number); return y * 12 + m; };
+const nowIdx = () => { const d = new Date(); return d.getFullYear() * 12 + d.getMonth() + 1; };
+const fmtMes = k => { const [y, m] = k.split("-"); return `${MESES[+m - 1]} ${y}`; };
+const fmtFecha = s => { const d = parseF(s); return `${DIAS[(d.getDay() + 6) % 7]} ${d.getDate()} ${MESES[d.getMonth()].slice(0, 3)}`; };
+const fmtCorto = s => { const d = parseF(s); return `${d.getDate()} ${MESES[d.getMonth()].slice(0, 3)}`; };
+const diasDelMes = mk => {
+  const [y, m] = mk.split("-").map(Number);
+  const n = new Date(y, m, 0).getDate();
+  return Array.from({ length: n }, (_, i) => fk(new Date(y, m - 1, i + 1)));
+};
+// Posición de una fecha dentro de su mes entre los días de su misma semana (0 = primera ocurrencia, 1 = segunda...)
+const ocurrenciaEnMes = f => diasDelMes(mesDeFecha(f)).filter(x => diaSemana(x) === diaSemana(f)).indexOf(f);
+// Fecha del mes "mk" que es la n-ésima ocurrencia (0-based) de ese día de la semana; null si ese mes no la tiene
+const fechaDeOcurrencia = (mk, dia, oc) => diasDelMes(mk).filter(f => diaSemana(f) === dia)[oc] || null;
+// Pesos ($): separador de miles con punto; decimales solo si el monto los tiene
+const fmtMoney = n => {
+  const v = Number(n) || 0;
+  const conDec = Math.round(v * 100) % 100 !== 0;
+  return "$" + v.toLocaleString("de-DE", { minimumFractionDigits: conDec ? 2 : 0, maximumFractionDigits: 2 });
+};
+
+/* ============ Modelo: clases, ausencias y recuperaciones ============ */
+const crearClase = (alumnoId, fecha, hora, tipo = "regular", extra = {}) => ({
+  id: uid(), alumnoId, fecha, hora, tipo,
+  estado: fecha < hoyK() ? "asistio" : "programada",
+  origenId: null,
+  recuperadaPor: null,
+  arrastre: false, // ausencia de la última semana: recuperable solo en el mes siguiente
+  ...extra,
+});
+
+const generarMes = (mk, alumnoId, dia, hora) =>
+  diasDelMes(mk).filter(f => diaSemana(f) === dia).map(f => crearClase(alumnoId, f, hora));
+
+// Quita una clase. Si era recuperación, libera la ausencia original.
+// Si la clase tenía una recuperación agendada, la quita también.
+const quitarClase = (clases, id) => {
+  const c = clases.find(x => x.id === id);
+  const ids = new Set([id]);
+  if (c?.recuperadaPor) ids.add(c.recuperadaPor);
+  return clases
+    .filter(x => !ids.has(x.id))
+    .map(x => (c?.origenId && x.id === c.origenId) ? { ...x, recuperadaPor: null } : x);
+};
+
+// Vincula una recuperación nueva con su ausencia original
+const vincularOrigen = (clases, origenId, recId) =>
+  clases.map(c => c.id === origenId ? { ...c, recuperadaPor: recId } : c);
+
+/* ============ Última semana del mes y arrastre ============ */
+// Día laborable: lunes a viernes, sin feriados internacionales
+const esLaborable = f => {
+  const wd = parseF(f).getDay();
+  return wd !== 0 && wd !== 6 && !FERIADOS.includes(f.slice(5));
+};
+// Últimos 7 días laborales del mes
+const ultimaSemanaDelMes = mk => diasDelMes(mk).filter(esLaborable).slice(-7);
+const esUltimaSemana = f => ultimaSemanaDelMes(mesDeFecha(f)).includes(f);
+
+// Ausencias de última semana (arrastradas) que un alumno generó en un mes
+const arrastresDe = (clases, alumnoId, mk) =>
+  clases.filter(c => c.alumnoId === alumnoId && c.tipo === "regular" && c.arrastre && mesDeFecha(c.fecha) === mk);
+
+// Solo pueden recuperarse durante el mes siguiente
+const mesLimiteArrastre = c => shiftMes(mesDeFecha(c.fecha), 1);
+// Vencen al terminar el mes siguiente
+const arrastreVencido = c => !!c.arrastre && mesIdx(mesKey(0)) > mesIdx(mesLimiteArrastre(c));
+
+// Una recuperación es "diferida" si su ausencia es de última semana y se agenda en otro mes (el siguiente).
+// Las diferidas no restan de las 2 recuperaciones base del mes.
+const esDiferida = (clases, rec) => {
+  const o = clases.find(x => x.id === rec.origenId);
+  return !!o && !!o.arrastre && mesDeFecha(o.fecha) !== mesDeFecha(rec.fecha);
+};
+
+// Ausencia de última semana del mes anterior que todavía puede pasarse al mes "mk"
+const pasaAMes = (clases, c, mk) => {
+  if (!c.arrastre || c.tipo !== "regular" || mesDeFecha(c.fecha) !== shiftMes(mk, -1)) return false;
+  const r = c.recuperadaPor ? clases.find(x => x.id === c.recuperadaPor) : null;
+  return !r || mesDeFecha(r.fecha) === mk;
+};
+
+// Cupo de recuperaciones de un alumno en un mes.
+// base = hasta 2 normales (las de arrastre no restan de este cupo)
+// arr  = 1 por cada ausencia arrastrada del mes anterior, menos las ya usadas
+const cupoRec = (clases, alumnoId, mk) => {
+  const usadas = clases.filter(c => c.tipo === "recuperacion" && c.alumnoId === alumnoId && mesDeFecha(c.fecha) === mk);
+  const usadasArr = usadas.filter(r => esDiferida(clases, r)).length;
+  const usadasBase = usadas.length - usadasArr;
+  const arrTotal = clases.filter(c => c.alumnoId === alumnoId && pasaAMes(clases, c, mk)).length;
+  return {
+    base: Math.max(0, MAX_REC - usadasBase),
+    arr: Math.max(0, arrTotal - usadasArr),
+    arrTotal,
+  };
+};
+
+// Alumno activo: los dados de baja no entran en copiar, pegar ni replicar horarios
+const esActivo = a => a.activo !== false;
+
+// Pendientes de recuperar: ausencias sin recuperación y que no hayan vencido
+// Actividad de un turno: la guardada en la clase; si es una clase antigua sin dato, la materia del alumno (si es Pilates o Reeducación)
+const actividadDeAlumno = al => (al && ACTIVIDADES.includes(al.materia) ? al.materia : null);
+const actividadDe = (c, al) => c.actividad || actividadDeAlumno(al);
+// Las ausencias en Reeducación NO pasan a recuperaciones (se reagendan a mano); las de Pilates siguen el protocolo normal
+const esRecuperable = (c, alumnos) => actividadDe(c, alumnos.find(x => x.id === c.alumnoId)) !== "Reeducación";
+
+const pendientesDe = (clases, alumnos = []) =>
+  clases.filter(c => c.tipo === "regular" && c.estado === "ausente" && !c.recuperadaPor && !arrastreVencido(c) && esRecuperable(c, alumnos));
+
+const textoArrastre = c =>
+  `Ausencia de la última semana de ${fmtMes(mesDeFecha(c.fecha))}: puedes recuperarla ese mismo mes (cuenta como una de sus 2) o pasarla a ${fmtMes(mesLimiteArrastre(c))} sin restar de las 2 de ese mes. Vence al terminar ${fmtMes(mesLimiteArrastre(c))}.`;
+
+/* ============ Cupos por turno ============ */
+// Una ausencia libera su lugar. Regulares y recuperaciones ocupan cupo.
+const ocupantes = (clases, fecha, hora) =>
+  clases.filter(c => c.fecha === fecha && c.hora === hora && c.estado !== "ausente").length;
+
+const evaluarCupo = (clases, fecha, hora, alumnoId) => {
+  if (clases.some(c => c.alumnoId === alumnoId && c.fecha === fecha && c.hora === hora)) return "duplicado";
+  const n = ocupantes(clases, fecha, hora);
+  if (n >= CUPO_MAXIMO) return "lleno";
+  if (n >= CUPO_REGULAR) return "completo";
+  return "libre";
+};
+
+// Agenda en varias fechas respetando el cupo.
+// extra=false: los turnos en 5/5 quedan en "completos" sin agregarse.
+// extra=true: se permite el 6.º alumno. Un turno en 6 siempre queda bloqueado.
+const agendarSeguro = (clases, { alumnoId, fechas, hora, tipo = "regular", origenId = null, extra = false, programada = false, actividad = null }) => {
+  let out = clases;
+  const res = { nuevas: [], completos: [], llenos: [], dup: [] };
+  fechas.forEach(f => {
+    const r = evaluarCupo(out, f, hora, alumnoId);
+    if (r === "duplicado") res.dup.push({ alumnoId, fecha: f, hora, actividad });
+    else if (r === "lleno") res.llenos.push({ alumnoId, fecha: f, hora, actividad });
+    else if (r === "completo" && !extra) res.completos.push({ alumnoId, fecha: f, hora, actividad });
+    else {
+      // programada: la clase nace sin marcas de asistencia (pegar/replicar horarios)
+      const c = crearClase(alumnoId, f, hora, tipo, { origenId, actividad, ...(programada ? { estado: "programada" } : {}) });
+      res.nuevas.push(c);
+      out = [...out, c];
+    }
+  });
+  return { clases: out, ...res };
+};
+
+
+
+// Suma como cupo extra los turnos que estaban completos (5/5).
+const sumarExtra = (clases, p) => {
+  let out = clases;
+  const res = { nuevas: [], llenos: [] };
+  p.items.forEach(it => {
+    const r = agendarSeguro(out, {
+      alumnoId: it.alumnoId ?? p.alumnoId, fechas: [it.fecha], hora: it.hora,
+      tipo: p.tipo, origenId: p.origenId, extra: true, programada: !!p.programada, actividad: it.actividad ?? p.actividad ?? null,
+    });
+    out = r.clases;
+    res.nuevas.push(...r.nuevas);
+    res.llenos.push(...r.llenos);
+  });
+  return { clases: out, ...res };
+};
+
+// Mensajes según el resultado de agendar
+const avisosDe = (r, dupMsg = "Ese alumno ya tiene esa clase asignada.") => {
+  const out = [];
+  if (r.nuevas.length) out.push({ tipo: "ok", texto: `✔ ${r.nuevas.length} ${r.nuevas.length === 1 ? "clase agregada" : "clases agregadas"}.` });
+  if (r.llenos.length) out.push({ tipo: "error", texto: "horario lleno (6 alumnos)" });
+  if (r.completos.length) out.push({ tipo: "warn", texto: "Ese turno está completo" });
+  if (!out.length && r.dup.length) out.push({ tipo: "info", texto: dupMsg });
+  return out;
+};
+
+/* ============ Pagos ============ */
+const estadoPago = (pagos, alumnoId, mes) => {
+  const p = pagos.find(x => x.alumnoId === alumnoId && x.mes === mes);
+  if (p?.estado === "pagado") return "pagado";
+  const diff = mesIdx(mes) - nowIdx();
+  if (diff < 0 || (diff === 0 && new Date().getDate() > DIA_VENCIMIENTO)) return "atrasado";
+  return "pendiente";
+};
+
+/* ============ Datos de ejemplo y migración ============ */
+const seed = () => {
+  const alumnos = [
+    { id: "a1", nombre: "Ana García",   contacto: "+34 611 223 344", materia: "Pilates", precio: 80, notas: "Prepara selectividad. Prefiere ejercicios prácticos." },
+    { id: "a2", nombre: "Luis Pérez",   contacto: "+34 622 334 455", materia: "Reeducación", precio: 70, notas: "Enfoque en conversación. Paga por transferencia." },
+    { id: "a3", nombre: "María Ruiz",   contacto: "+34 633 445 566", materia: "Pilates",precio: 90, notas: "Nivel bachillerato. Viene con su hermano los jueves." },
+    { id: "a4", nombre: "Carlos Soto",  contacto: "+34 644 556 677", materia: "Reeducación",precio: 60, notas: "Redacción de ensayos argumentativos." },
+    { id: "a5", nombre: "Sofía Medina", contacto: "+34 655 667 788", materia: "Pilates",precio: 85, notas: "Preparación de olimpiadas científicas." },
+  ];
+  const slots = [
+    { alumnoId: "a1", dia: 0, hora: 16 }, { alumnoId: "a1", dia: 2, hora: 16 },
+    { alumnoId: "a2", dia: 1, hora: 18 }, { alumnoId: "a2", dia: 3, hora: 18 },
+    { alumnoId: "a3", dia: 0, hora: 10 }, { alumnoId: "a3", dia: 4, hora: 17 },
+    { alumnoId: "a4", dia: 2, hora: 19 },
+    { alumnoId: "a5", dia: 4, hora: 9 },  { alumnoId: "a5", dia: 5, hora: 11 },
+  ];
+  const clases = [mesKey(-1), mesKey(0), mesKey(1)].flatMap(mk =>
+    slots.flatMap(s => generarMes(mk, s.alumnoId, s.dia, s.hora)));
+
+  // Carlos faltó el mes pasado y ya recuperó esa clase este mes
+  const ausenteCarlos = clases.find(c => c.alumnoId === "a4" && mesDeFecha(c.fecha) === mesKey(-1));
+  if (ausenteCarlos) {
+    const recId = uid();
+    ausenteCarlos.estado = "ausente";
+    ausenteCarlos.recuperadaPor = recId;
+    clases.push({
+      id: recId, alumnoId: "a4", fecha: diasDelMes(mesKey(0))[9], hora: 19,
+      tipo: "recuperacion", estado: "programada", origenId: ausenteCarlos.id, recuperadaPor: null, arrastre: false,
+    });
+  }
+  // Luis faltó una clase de este mes que aún no recupera
+  const ausenteLuis = clases.find(c => c.alumnoId === "a2" && mesDeFecha(c.fecha) === mesKey(0) && c.fecha < hoyK());
+  if (ausenteLuis) ausenteLuis.estado = "ausente";
+
+  const pagos = [];
+  const add = (alumnoId, mes, estado) => pagos.push({ id: uid(), alumnoId, mes, estado });
+  const p2 = mesKey(-2), p1 = mesKey(-1), c = mesKey(0);
+  ["a1","a2","a3","a4","a5"].forEach(id => add(id, p2, "pagado"));
+  ["a1","a2","a3","a5"].forEach(id => add(id, p1, "pagado"));
+  add("a4", p1, "pendiente");
+  add("a1", c, "pagado"); add("a3", c, "pagado"); add("a5", c, "pagado");
+  return { alumnos, clases, pagos };
+};
+
+const migrarV1 = v1 => ({
+  alumnos: v1.alumnos,
+  pagos: v1.pagos,
+  clases: [mesKey(-1), mesKey(0), mesKey(1)].flatMap(mk =>
+    v1.bloques.flatMap(b => generarMes(mk, b.alumnoId, b.dia, b.hora))),
+});
+
+const cargar = () => {
+  try { const d = JSON.parse(localStorage.getItem(STORAGE_KEY)); if (d?.clases) return d; } catch (e) {}
+  try { const v1 = JSON.parse(localStorage.getItem(LEGACY_KEY)); if (v1?.bloques) return migrarV1(v1); } catch (e) {}
+  return seed();
+};
+
+/* ============ Borrador temporal (sobrevive a cambios de sección) ============ */
+const borradorInicial = () => ({
+  agenda: { vista: "semana", fecha: hoyK(), alumnoId: "", hora: null, q: "" },
+  rec: { alumnoId: "", origenId: "", fecha: hoyK(), hora: null },
+});
+
+const cargarBorrador = () => {
+  try {
+    const b = JSON.parse(sessionStorage.getItem(BORR_KEY));
+    if (b?.agenda && b?.rec) return b;
+  } catch (e) {}
+  return borradorInicial();
+};
+
+/* ============ App principal ============ */
+function App() {
+  const [data, setData] = useState(cargar);
+  const [historial, setHistorial] = useState([]); // pila global de estados anteriores de las clases (máx. MAX_HIST)
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const [tab, setTab] = useState("alumnos");
+  const [borrador, setBorrador] = useState(cargarBorrador);
+  const [copia, setCopia] = useState(null);
+  const [sync, setSync] = useState(db ? "conectando" : "local");
+  const listo = useRef(false);        // ya llegó la primera respuesta de la nube
+  const vieneDeNube = useRef(false);  // evita reenviar a la nube lo que acaba de llegar
+  const ultimoEnviado = useRef(null); // última versión conocida (enviada o recibida)
+  const pendientes = useRef(0);       // escrituras aún no confirmadas por Firestore
+
+  const guardarNube = state => {
+    pendientes.current++;
+    setSync("guardando");
+    const limpio = JSON.parse(JSON.stringify(state)); // quita valores undefined, que Firestore no admite
+    return db.collection(NUBE_COL).doc(NUBE_DOC).set({ state: limpio, actualizado: Date.now() })
+      .then(() => { pendientes.current--; if (!pendientes.current) setSync("ok"); })
+      .catch(() => { pendientes.current--; setSync("error"); });
+  };
+
+  // Guarda en local y sube a la nube los cambios hechos en ESTE dispositivo
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    if (!db || !listo.current) return;
+    if (vieneDeNube.current) { vieneDeNube.current = false; return; }
+    const s = JSON.stringify(data);
+    if (s === ultimoEnviado.current) return;
+    ultimoEnviado.current = s;
+    guardarNube(data);
+  }, [data]);
+
+  // Escucha en tiempo real: lo que cambie en la PC o en el celular aparece en el otro
+  useEffect(() => {
+    if (!db) return;
+    const ref = db.collection(NUBE_COL).doc(NUBE_DOC);
+    const off = ref.onSnapshot(snap => {
+      if (snap.metadata.hasPendingWrites) return;
+      if (snap.metadata.fromCache && !snap.exists) return;
+      listo.current = true;
+      if (!snap.exists) { // primera vez: sube los datos de este dispositivo
+        ultimoEnviado.current = JSON.stringify(data);
+        guardarNube(data);
+        return;
+      }
+      if (pendientes.current > 0) return; // hay cambios propios sin confirmar: no pisarlos
+      const remoto = snap.data().state;
+      if (!remoto) return;
+      const s = JSON.stringify(remoto);
+      if (s !== ultimoEnviado.current) {
+        ultimoEnviado.current = s;
+        vieneDeNube.current = true;
+        setHistorial([]); // cambió desde otro dispositivo: los pasos guardados ya no son fiables
+        setData(remoto);
+      }
+      setSync("ok");
+    }, () => setSync("error"));
+    return () => off();
+  }, []);
+
+  // Al volver a la pestaña o al celular, reconecta con la nube
+  useEffect(() => {
+    if (!db) return;
+    const onVis = () => { if (document.visibilityState === "visible") db.enableNetwork().catch(() => {}); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  useEffect(() => { try { sessionStorage.setItem(BORR_KEY, JSON.stringify(borrador)); } catch (e) {} }, [borrador]);
+
+  // Todo cambio de clases hecho en este dispositivo guarda el estado anterior en el historial.
+  // Si el cambio también toca alumnos (eliminar un alumno) el historial se reinicia.
+  const set = patch => {
+    if (patch.clases) {
+      const prev = dataRef.current.clases;
+      if (patch.alumnos) setHistorial([]);
+      else if (JSON.stringify(prev) !== JSON.stringify(patch.clases)) setHistorial(h => [...h, prev].slice(-MAX_HIST));
+    }
+    setData(d => ({ ...d, ...patch }));
+  };
+
+  // Al cambiar la materia de un alumno, sus horarios existentes conservan la actividad que tenían:
+  // se les guarda la actividad anterior (también en el historial de Deshacer). No cuenta como paso nuevo.
+  const estamparActividad = (alumnoId, act) => {
+    const f = cl => cl.map(c => (c.alumnoId === alumnoId && !c.actividad) ? { ...c, actividad: act } : c);
+    setData(d => ({ ...d, clases: f(d.clases) }));
+    setHistorial(h => h.map(f));
+  };
+
+  // Restaura el estado anterior de las clases. No se registra como un cambio nuevo;
+  // al cambiar `data`, el efecto de sincronización lo sube a Firestore como cualquier otro cambio.
+  const deshacer = () => {
+    if (!historial.length) return false;
+    const prev = historial[historial.length - 1];
+    setHistorial(h => h.slice(0, -1));
+    setData(d => ({ ...d, clases: prev }));
+    return true;
+  };
+  const editBorr = (k, patch) => setBorrador(b => ({ ...b, [k]: { ...b[k], ...patch } }));
+  const resetBorr = k => setBorrador(b => ({ ...b, [k]: borradorInicial()[k] }));
+
+  const tabs = [
+    { id: "alumnos",   label: "Alumnos",   icon: "👥" },
+    { id: "pagos",     label: "Pagos",     icon: "💳" },
+    { id: "agenda",    label: "Agenda",    icon: "📅" },
+    { id: "recuperar", label: "Recuperar", icon: "🔁" },
+  ];
+
+  return (
+    <div className="min-h-screen">
+      <header className="bg-white/85 backdrop-blur sticky top-0 z-20 border-b border-slate-200">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white grid place-items-center font-bold shadow-sm">C</div>
+            <div>
+              <h1 className="font-semibold leading-tight">ClasesPro</h1>
+              <p className="text-xs text-slate-500">Alumnos, pagos y horarios</p>
+              <SyncPill estado={sync} />
+            </div>
+          </div>
+          <nav className="flex bg-slate-100 rounded-xl p-1 gap-1">
+            {tabs.map(t => (
+              <button key={t.id} onClick={() => setTab(t.id)}
+                className={`flex-1 sm:flex-none px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition ${
+                  tab === t.id ? "bg-white shadow-sm text-indigo-600" : "text-slate-500 hover:text-slate-800"}`}>
+                <span className="mr-1">{t.icon}</span>{t.label}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-6 sm:py-8">
+        {tab === "alumnos" && <AlumnosTab data={data} set={set} estampar={estamparActividad} />}
+        {tab === "pagos" && <PagosTab data={data} set={set} />}
+        {tab === "agenda" && (
+          <AgendaTab data={data} set={set} pasos={historial.length} deshacer={deshacer}
+            borr={borrador.agenda} setBorr={p => editBorr("agenda", p)}
+            copia={copia} setCopia={setCopia} />
+        )}
+        {tab === "recuperar" && (
+          <RecuperarTab data={data} set={set}
+            borr={borrador.rec} setBorr={p => editBorr("rec", p)}
+            resetBorr={() => resetBorr("rec")} />
+        )}
+      </main>
+    </div>
+  );
+}
+
+/* ============ Componentes comunes ============ */
+function Stat({ label, value, sub }) {
+  return (
+    <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4">
+      <p className="text-xs uppercase tracking-wide text-slate-500">{label}</p>
+      <p className="text-2xl font-bold mt-1">{value}</p>
+      {sub && <p className="text-xs text-slate-400 mt-0.5">{sub}</p>}
+    </div>
+  );
+}
+
+function Avisos({ items }) {
+  if (!items || !items.length) return null;
+  return (
+    <div className="space-y-2">
+      {items.map((a, i) => (
+        <p key={i} className={`text-sm rounded-xl px-3 py-2 ${AVISO_CLS[a.tipo] || AVISO_CLS.info}`}>{a.texto}</p>
+      ))}
+    </div>
+  );
+}
+
+const SYNC_INFO = {
+  local: { txt: "Solo en este dispositivo", dot: "bg-slate-400" },
+  conectando: { txt: "Conectando…", dot: "bg-amber-400 animate-pulse" },
+  guardando: { txt: "Guardando…", dot: "bg-amber-400 animate-pulse" },
+  ok: { txt: "Sincronizado", dot: "bg-emerald-500" },
+  error: { txt: "Sin conexión", dot: "bg-rose-500" },
+};
+
+function SyncPill({ estado }) {
+  const s = SYNC_INFO[estado] || SYNC_INFO.local;
+  return (
+    <span className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+      <span className={`w-1.5 h-1.5 rounded-full ${s.dot}`} />{s.txt}
+    </span>
+  );
+}
+
+function EstadoClase({ estado }) {
+  return <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${ESTADO_CLASE[estado].cls}`}>{ESTADO_CLASE[estado].label}</span>;
+}
+
+/* ============ 1. Gestión de alumnos ============ */
+const VACIO = { nombre: "", contacto: "", materia: "", notas: "", precio: "" };
+
+function AlumnosTab({ data, set, estampar }) {
+  const [form, setForm] = useState(VACIO);
+  const [editId, setEditId] = useState(null);
+  const [q, setQ] = useState("");
+  const [error, setError] = useState("");
+  const [aviso, setAviso] = useState("");
+  useEffect(() => { if (!aviso) return; const t = setTimeout(() => setAviso(""), 7000); return () => clearTimeout(t); }, [aviso]);
+  const alumnos = data.alumnos;
+  const filtrados = alumnos.filter(a => (a.nombre + " " + a.materia).toLowerCase().includes(q.toLowerCase()));
+  const upd = (k, v) => setForm(f => ({ ...f, [k]: v }));
+  const clasesMes = data.clases.filter(c => c.tipo === "regular" && mesDeFecha(c.fecha) === mesKey(0));
+
+  const guardar = e => {
+    e.preventDefault();
+    if (!form.nombre.trim() || !form.materia.trim()) { setError("Nombre y materia son obligatorios."); return; }
+    setError("");
+    const item = { ...form, nombre: form.nombre.trim(), precio: Number(form.precio) || 0 };
+    if (editId) {
+      const prev = alumnos.find(a => a.id === editId);
+      if (prev && prev.materia !== item.materia) {
+        // sus horarios existentes quedan como están (con la actividad que tenían)
+        if (ACTIVIDADES.includes(prev.materia)) estampar(editId, prev.materia);
+        setAviso("capaz algún horario lo tengas que actualizar");
+      }
+      set({ alumnos: alumnos.map(a => a.id === editId ? { ...a, ...item } : a) });
+    }
+    else set({ alumnos: [...alumnos, { ...item, id: uid() }] });
+    setForm(VACIO); setEditId(null);
+  };
+
+  const editar = a => {
+    setEditId(a.id);
+    setForm({ nombre: a.nombre, contacto: a.contacto || "", materia: a.materia, notas: a.notas || "", precio: a.precio ?? "" });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const cancelar = () => { setForm(VACIO); setEditId(null); setError(""); };
+
+  const toggleActivo = a => set({ alumnos: alumnos.map(x => x.id === a.id ? { ...x, activo: !esActivo(x) } : x) });
+
+  const eliminar = a => {
+    if (!confirm(`¿Eliminar a ${a.nombre}? También se borrarán sus clases, recuperaciones y pagos.`)) return;
+    set({
+      alumnos: alumnos.filter(x => x.id !== a.id),
+      pagos: data.pagos.filter(p => p.alumnoId !== a.id),
+      clases: data.clases.filter(c => c.alumnoId !== a.id),
+    });
+    if (editId === a.id) cancelar();
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="grid grid-cols-2 gap-4 max-w-md">
+        <Stat label="Alumnos" value={alumnos.length} />
+      </div>
+      {aviso && <p className="text-sm rounded-xl px-3 py-2 bg-amber-50 text-amber-700 max-w-md">{aviso}</p>}
+
+      <section className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+        <h2 className="text-lg font-semibold mb-4">{editId ? "Editar alumno" : "Nuevo alumno"}</h2>
+        <form onSubmit={guardar} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <label className="text-sm font-medium text-slate-600">Nombre *
+            <input className={inputCls + " mt-1"} value={form.nombre} onChange={e => upd("nombre", e.target.value)} placeholder="Ej. Ana García" />
+          </label>
+          <label className="text-sm font-medium text-slate-600">Teléfono / Contacto
+            <input className={inputCls + " mt-1"} value={form.contacto} onChange={e => upd("contacto", e.target.value)} placeholder="+34 600 000 000" />
+          </label>
+          <label className="text-sm font-medium text-slate-600">Materia *
+            <select className={selectCls + " mt-1"} value={form.materia} onChange={e => upd("materia", e.target.value)}>
+              <option value="">Selecciona…</option>
+              {MATERIAS.map(m => <option key={m} value={m}>{m}</option>)}
+              {form.materia && !MATERIAS.includes(form.materia) && <option value={form.materia}>{form.materia} (anterior)</option>}
+            </select>
+          </label>
+          <label className="text-sm font-medium text-slate-600">Precio mensual ($)
+            <input type="number" min="0" className={inputCls + " mt-1"} value={form.precio} onChange={e => upd("precio", e.target.value)} placeholder="80" />
+          </label>
+          <label className="md:col-span-2 text-sm font-medium text-slate-600">Notas
+            <textarea rows="3" className={inputCls + " mt-1 resize-none"} value={form.notas} onChange={e => upd("notas", e.target.value)} placeholder="Objetivos, nivel, observaciones..." />
+          </label>
+          {error && <p className="md:col-span-2 text-sm text-rose-600">{error}</p>}
+          <div className="md:col-span-2 flex flex-col sm:flex-row gap-3 sm:justify-end">
+            {editId && <button type="button" onClick={cancelar} className="px-5 py-2.5 rounded-xl text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>}
+            <button type="submit" className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm">
+              {editId ? "Guardar cambios" : "Agregar alumno"}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+          <h2 className="text-lg font-semibold">Alumnos registrados</h2>
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Buscar por nombre o materia..."
+            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm w-full sm:w-72 focus:outline-none focus:ring-2 focus:ring-indigo-400" />
+        </div>
+        {filtrados.length === 0 && <p className="text-slate-500 text-sm">No hay alumnos que coincidan.</p>}
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          {filtrados.map(a => {
+            const n = clasesMes.filter(c => c.alumnoId === a.id).length;
+            return (
+              <article key={a.id} className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col hover:shadow-md transition">
+                <div className="flex items-start gap-3">
+                  <div className="w-11 h-11 rounded-xl bg-indigo-100 text-indigo-700 grid place-items-center font-semibold">{a.nombre.charAt(0)}</div>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="font-semibold truncate">{a.nombre}{!esActivo(a) && <span className="ml-2 text-[11px] font-medium text-rose-600">· Dado de baja</span>}</h3>
+                    <span className="inline-block mt-1 text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">{a.materia}</span>
+                  </div>
+                  <span className="text-sm font-semibold text-slate-700">{fmtMoney(a.precio)}</span>
+                </div>
+                <div className="mt-4 space-y-1.5 text-sm text-slate-600">
+                  <p>📞 {a.contacto || "Sin contacto"}</p>
+                  <p>🗓️ {n} {n === 1 ? "clase" : "clases"} este mes</p>
+                </div>
+                {a.notas && <p className="mt-3 text-sm text-slate-500 bg-slate-50 rounded-xl p-3 line-clamp-3">{a.notas}</p>}
+                <div className="mt-auto pt-4 flex gap-2">
+                  <button onClick={() => editar(a)} className="flex-1 py-2 rounded-xl text-sm font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100">Editar</button>
+                  <button onClick={() => toggleActivo(a)} className="flex-1 py-2 rounded-xl text-sm font-medium bg-slate-100 text-slate-700 hover:bg-slate-200">{esActivo(a) ? "Dar de baja" : "Reactivar"}</button>
+                  <button onClick={() => eliminar(a)} className="flex-1 py-2 rounded-xl text-sm font-medium bg-rose-50 text-rose-600 hover:bg-rose-100">Eliminar</button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/* ============ 2. Control de pagos ============ */
+function PagosTab({ data, set }) {
+  const yNow = new Date().getFullYear();
+  const years = [yNow - 2, yNow - 1, yNow, yNow + 1];
+  const [mes, setMes] = useState(mesKey(0));
+  const [anio, mm] = mes.split("-");
+
+  const toggle = a => {
+    const est = estadoPago(data.pagos, a.id, mes);
+    const existe = data.pagos.find(p => p.alumnoId === a.id && p.mes === mes);
+    let pagos;
+    if (est === "pagado") pagos = data.pagos.map(p => p.id === existe.id ? { ...p, estado: "pendiente" } : p);
+    else if (existe) pagos = data.pagos.map(p => p.id === existe.id ? { ...p, estado: "pagado" } : p);
+    else pagos = [...data.pagos, { id: uid(), alumnoId: a.id, mes, estado: "pagado" }];
+    set({ pagos });
+  };
+
+  const filas = data.alumnos.map(a => ({ a, est: estadoPago(data.pagos, a.id, mes) }));
+  const cont = { pagado: 0, pendiente: 0, atrasado: 0 };
+  let cobrado = 0, esperado = 0;
+  filas.forEach(({ a, est }) => { cont[est]++; esperado += a.precio || 0; if (est === "pagado") cobrado += a.precio || 0; });
+
+  const selCls = "rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400";
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold">Cuotas de {fmtMes(mes)}</h2>
+          <p className="text-sm text-slate-500">Vence el día {DIA_VENCIMIENTO} de cada mes.</p>
+        </div>
+        <div className="flex gap-2">
+          <select value={mm} onChange={e => setMes(`${anio}-${e.target.value}`)} className={selCls}>
+            {MESES.map((m, i) => <option key={m} value={pad(i + 1)}>{m}</option>)}
+          </select>
+          <select value={anio} onChange={e => setMes(`${e.target.value}-${mm}`)} className={selCls}>
+            {years.map(y => <option key={y} value={y}>{y}</option>)}
+          </select>
+          <button onClick={() => setMes(mesKey(0))} className="px-3 py-2 rounded-xl text-sm bg-slate-100 hover:bg-slate-200">Hoy</button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+          <p className="text-xs uppercase text-slate-500">Cobrado</p>
+          <p className="text-2xl font-bold text-emerald-600 mt-1">{fmtMoney(cobrado)}</p>
+          <p className="text-xs text-slate-400">de {fmtMoney(esperado)} esperado</p>
+        </div>
+        {["pagado","pendiente","atrasado"].map(k => (
+          <div key={k} className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+            <p className="text-xs uppercase text-slate-500 flex items-center gap-2"><span className={`w-2 h-2 rounded-full ${ESTADOS[k].dot}`} />{ESTADOS[k].label}</p>
+            <p className="text-2xl font-bold mt-1">{cont[k]}</p>
+            <p className="text-xs text-slate-400">alumnos</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm divide-y divide-slate-100">
+        {filas.length === 0 && <p className="p-6 text-sm text-slate-500">Aún no hay alumnos registrados.</p>}
+        {filas.map(({ a, est }) => (
+          <div key={a.id} className="p-4 sm:p-5 flex flex-col md:flex-row md:items-center gap-4">
+            <div className="flex items-center gap-3 flex-1 min-w-0">
+              <div className={`w-1.5 self-stretch rounded-full ${ESTADOS[est].dot}`} />
+              <div className="min-w-0">
+                <p className="font-semibold truncate">{a.nombre}</p>
+                <p className="text-sm text-slate-500 truncate">{a.materia} · {fmtMoney(a.precio)}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5" title="Historial (últimos 6 meses)">
+              {[5,4,3,2,1,0].map(n => {
+                const k = shiftMes(mes, -n);
+                const e = estadoPago(data.pagos, a.id, k);
+                return <span key={k} title={`${fmtMes(k)}: ${ESTADOS[e].label}`} className={`w-3 h-3 rounded-full ${ESTADOS[e].dot} ${n === 0 ? "ring-2 ring-offset-2 ring-slate-300" : "opacity-70"}`} />;
+              })}
+            </div>
+            <div className="flex items-center justify-between md:justify-end gap-3">
+              <span className={`text-xs font-semibold px-3 py-1 rounded-full ${ESTADOS[est].badge}`}>{ESTADOS[est].label}</span>
+              <button onClick={() => toggle(a)}
+                className={`px-4 py-2 rounded-xl text-sm font-medium transition whitespace-nowrap ${
+                  est === "pagado" ? "bg-slate-100 text-slate-700 hover:bg-slate-200" : "bg-emerald-600 text-white hover:bg-emerald-700 shadow-sm"}`}>
+                {est === "pagado" ? "Marcar pendiente" : "Marcar pagado"}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="text-xs text-slate-400">Puntos del historial: de más antiguo (izquierda) al mes seleccionado (derecha).</p>
+    </div>
+  );
+}
+
+/* ============ 3. Agenda y horarios ============ */
+function AgendaTab({ data, set, borr, setBorr, copia, setCopia, pasos, deshacer }) {
+  const { vista, fecha, alumnoId, hora } = borr;
+  const [avisos, setAvisos] = useState([]);
+  const [extraPend, setExtraPend] = useState(null); // turnos completos (5/5) pendientes de "sumar extra"
+  const [confirmar, setConfirmar] = useState(null); // { slots, mkDest }: espera Sí / No para sobrescribir el mes destino
+  const [confirmarBorrar, setConfirmarBorrar] = useState(false); // espera Sí / No para borrar los horarios del mes
+  const [modalAct, setModalAct] = useState(null); // "fecha" | "mes": pregunta Pilates o Reeducación (alumnos "Pilates/Reeducación")
+  useEffect(() => {
+    if (!modalAct) return;
+    const h = e => { if (e.key === "Escape") setModalAct(null); };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [modalAct]);
+
+  // Buscador de alumno en "Asignar clase"
+  const [busqAl, setBusqAl] = useState("");
+  const [listaAl, setListaAl] = useState(false);
+
+  const clases = data.clases;
+  const mes = mesDeFecha(fecha);
+  const dia = diaSemana(fecha);
+
+  const alumnoDe = id => data.alumnos.find(a => a.id === id);
+  const alSel = alumnoDe(alumnoId);
+  const coincidencias = data.alumnos.filter(a => normTxt(a.nombre).includes(normTxt(busqAl.trim())));
+  const elegirAlumno = a => { setBorr({ alumnoId: a.id }); setExtraPend(null); setBusqAl(""); setListaAl(false); };
+  const limpiarAlumno = () => { setBorr({ alumnoId: "" }); setExtraPend(null); setBusqAl(""); };
+  const nombreDe = id => alumnoDe(id)?.nombre.split(" ")[0] || "—";
+  const colorDe = id => COLORES[Math.max(0, data.alumnos.findIndex(a => a.id === id)) % COLORES.length];
+  // Filtro por nombre: solo cambia lo que se VE. Todas las acciones, los cupos y el guardado en Firebase
+  // siguen usando la lista completa de clases, así que filtrar nunca modifica ni pierde datos.
+  const qFiltro = borr.q || "";
+  const filtroActivo = qFiltro.trim() !== "";
+  const idsFiltro = new Set(data.alumnos.filter(a => normTxt(a.nombre).includes(normTxt(qFiltro.trim()))).map(a => a.id));
+  const visible = c => !filtroActivo || idsFiltro.has(c.alumnoId);
+  const clasesEn = (f, h) => clases.filter(c => c.fecha === f && c.hora === h && visible(c));
+  const delDia = f => clases.filter(c => c.fecha === f && visible(c)).sort((a, b) => a.hora - b.hora);
+
+  // Semana (lunes a domingo) que contiene la fecha seleccionada
+  const lunes = parseF(fecha);
+  lunes.setDate(lunes.getDate() - ((lunes.getDay() + 6) % 7));
+  const semana = Array.from({ length: 7 }, (_, i) => { const d = new Date(lunes); d.setDate(lunes.getDate() + i); return fk(d); });
+
+  const mover = n => {
+    const d = parseF(fecha);
+    if (vista === "mes") { d.setDate(1); d.setMonth(d.getMonth() + n); }
+    else d.setDate(d.getDate() + (vista === "semana" ? 7 * n : n));
+    setBorr({ fecha: fk(d) });
+  };
+
+  const titulo = vista === "mes" ? fmtMes(mes)
+    : vista === "semana" ? `${fmtCorto(semana[0])} – ${fmtCorto(semana[6])}`
+    : fmtFecha(fecha);
+
+
+  // Alumnos activos (los dados de baja no entran en copiar, pegar ni replicar)
+  const idsActivos = new Set(data.alumnos.filter(esActivo).map(a => a.id));
+
+  // Aplica un resultado de agendado: guarda clases, muestra avisos y ofrece "sumar extra" si hay turnos completos
+  const aplicar = r => {
+    set({ clases: r.clases });
+    setAvisos(avisosDe(r));
+    setExtraPend(r.completos.length ? { items: r.completos, tipo: "regular", origenId: null } : null);
+  };
+
+  const validar = () => {
+    if (!alumnoId) { setAvisos([{ tipo: "error", texto: "Selecciona un alumno." }]); return false; }
+    if (hora == null) { setAvisos([{ tipo: "error", texto: "Elige una hora." }]); return false; }
+    return true;
+  };
+
+  /* ---- Asignar a una fecha o a todo el mes ---- */
+  const ejecutarAsignar = (modo, actividad) => {
+    const fechas = modo === "mes" ? diasDelMes(mes).filter(f => diaSemana(f) === dia) : [fecha];
+    const r = agendarSeguro(clases, { alumnoId, fechas, hora, actividad });
+    aplicar(r, alumnoId);
+    if (r.nuevas.length) setBorr({ hora: null });
+  };
+
+  // Alumnos "Pilates/Reeducación": se pregunta la actividad antes de agendar. Los demás usan su materia.
+  const pedirAsignar = modo => {
+    if (!validar()) return;
+    const al = alumnoDe(alumnoId);
+    if (al?.materia === MATERIA_MIXTA) {
+      setModalAct(modo); setAvisos([]); setConfirmar(null); setConfirmarBorrar(false); setExtraPend(null);
+      return;
+    }
+    ejecutarAsignar(modo, actividadDeAlumno(al));
+  };
+
+  const elegirActividad = act => { const modo = modalAct; setModalAct(null); if (modo) ejecutarAsignar(modo, act); };
+
+  const asignarFecha = () => pedirAsignar("fecha");
+  const asignarMes = () => pedirAsignar("mes");
+
+  const sumarExtraClick = () => {
+    if (!extraPend) return;
+    const r = sumarExtra(clases, extraPend);
+    set({ clases: r.clases });
+    setAvisos(avisosDe({ nuevas: r.nuevas, completos: [], llenos: r.llenos, dup: [] }));
+    setExtraPend(null);
+    if (r.nuevas.length) setBorr({ hora: null });
+  };
+
+  /* ---- Copiar, pegar y replicar horarios ----
+     Se copia la grilla del mes tal cual: cada clase regular (incluidas las de turnos donde el alumno
+     estuvo ausente, pero sin su marca) de alumnos activos se guarda con su día de la semana, su hora y su
+     OCURRENCIA dentro del mes (1.er domingo, 2.º martes...). Al pegar, cada clase cae solo en esa misma
+     ocurrencia del mes destino. No se copian recuperaciones, bajas ni historial de asistencias. */
+  const horarioDeMes = mk => {
+    const vistos = new Set();
+    const out = [];
+    clases
+      .filter(c => c.tipo === "regular" && idsActivos.has(c.alumnoId) && mesDeFecha(c.fecha) === mk)
+      .forEach(c => {
+        const d = diaSemana(c.fecha);
+        const oc = ocurrenciaEnMes(c.fecha);
+        const act = actividadDe(c, alumnoDe(c.alumnoId));
+        const k = `${c.alumnoId}-${d}-${oc}-${c.hora}-${act}`;
+        if (!vistos.has(k)) { vistos.add(k); out.push({ alumnoId: c.alumnoId, dia: d, oc, hora: c.hora, actividad: act }); }
+      });
+    return out.sort((a, b) => a.oc - b.oc || a.dia - b.dia || a.hora - b.hora);
+  };
+
+  // Aplica la grilla copiada al mes destino con las reglas de cupo. Si sobrescribe, quita antes las clases
+  // regulares de alumnos activos de ese mes, conservando ausencias y clases vinculadas a recuperaciones.
+  // Las clases nuevas nacen "programadas" (sin marcas de asistencia ni ausencia).
+  const aplicarHorarios = (slots, mkDest, sobrescribir) => {
+    setConfirmar(null);
+    const validos = slots.filter(s => idsActivos.has(s.alumnoId));
+    if (!validos.length) { setAvisos([{ tipo: "info", texto: "No hay horarios de alumnos activos para aplicar." }]); return; }
+    let out = sobrescribir
+      ? clases.filter(c => !(c.tipo === "regular" && idsActivos.has(c.alumnoId) && mesDeFecha(c.fecha) === mkDest && c.estado !== "ausente" && !c.recuperadaPor))
+      : clases;
+    const tot = { nuevas: [], completos: [], llenos: [], dup: [], omitidos: 0 };
+    validos.forEach(s => {
+      const f = fechaDeOcurrencia(mkDest, s.dia, s.oc);
+      if (!f) { tot.omitidos++; return; } // el mes destino no tiene esa ocurrencia (ej. 5.º domingo)
+      const r = agendarSeguro(out, { alumnoId: s.alumnoId, fechas: [f], hora: s.hora, programada: true, actividad: s.actividad ?? null });
+      out = r.clases;
+      tot.nuevas.push(...r.nuevas);
+      tot.completos.push(...r.completos);
+      tot.llenos.push(...r.llenos);
+      tot.dup.push(...r.dup);
+    });
+    set({ clases: out });
+    const extras = tot.omitidos
+      ? [{ tipo: "warn", texto: `${tot.omitidos} ${tot.omitidos === 1 ? "clase no se copió" : "clases no se copiaron"}: ${fmtMes(mkDest)} no tiene esa misma posición (por ejemplo, un 5.º día de la semana).` }]
+      : [];
+    setAvisos([{ tipo: "info", texto: `Horarios aplicados en ${fmtMes(mkDest)}${sobrescribir ? " (reemplazados)" : ""}.` }, ...avisosDe(tot), ...extras]);
+    setExtraPend(tot.completos.length ? { items: tot.completos, tipo: "regular", origenId: null, programada: true } : null);
+  };
+
+  // Pide confirmación Sí / No solo si el mes destino ya tiene horarios de alumnos activos
+  const intentarAplicar = (slots, mkDest) => {
+    if (!slots.length) { setAvisos([{ tipo: "info", texto: "No hay horarios de alumnos activos para aplicar." }]); return; }
+    const hayHorarios = clases.some(c => c.tipo === "regular" && idsActivos.has(c.alumnoId) && mesDeFecha(c.fecha) === mkDest);
+    if (hayHorarios) { setConfirmar({ slots, mkDest }); setConfirmarBorrar(false); setAvisos([]); setExtraPend(null); return; }
+    aplicarHorarios(slots, mkDest, false);
+  };
+
+  const copiarHorario = () => {
+    const slots = horarioDeMes(mes);
+    if (!slots.length) { setAvisos([{ tipo: "info", texto: `No hay horarios de alumnos activos en ${fmtMes(mes)} para copiar.` }]); return; }
+    setCopia({ mes, slots });
+    setConfirmar(null);
+    setConfirmarBorrar(false);
+    setAvisos([{ tipo: "info", texto: `📋 Horario copiado: ${slots.length} ${slots.length === 1 ? "clase" : "clases"} de ${fmtMes(mes)}.` }]);
+  };
+
+  const pegarHorario = () => { if (copia) intentarAplicar(copia.slots, mes); };
+
+  const replicarSiguiente = () => intentarAplicar(horarioDeMes(mes), shiftMes(mes, 1));
+
+  /* ---- Borrar los horarios del mes seleccionado ---- */
+  // Vacía la grilla del mes (fijos, extras, recuperaciones y ausencias). Alumnos, datos y pagos no se tocan.
+  // Las clases de otros meses que estaban vinculadas a las borradas quedan libres (sin vínculo).
+  const pedirBorrarMes = () => {
+    setConfirmar(null); setExtraPend(null);
+    if (!clases.some(c => mesDeFecha(c.fecha) === mes)) { setConfirmarBorrar(false); setAvisos([{ tipo: "info", texto: `${fmtMes(mes)} no tiene horarios para borrar.` }]); return; }
+    setAvisos([]);
+    setConfirmarBorrar(true);
+  };
+
+  const borrarMes = () => {
+    const enMes = new Set(clases.filter(c => mesDeFecha(c.fecha) === mes).map(c => c.id));
+    const out = clases
+      .filter(c => !enMes.has(c.id))
+      .map(c => {
+        let x = c;
+        if (x.recuperadaPor && enMes.has(x.recuperadaPor)) x = { ...x, recuperadaPor: null };
+        if (x.origenId && enMes.has(x.origenId)) x = { ...x, origenId: null };
+        return x;
+      });
+    set({ clases: out });
+    setConfirmarBorrar(false);
+    setExtraPend(null);
+    setAvisos([{ tipo: "info", texto: `🗑️ Horarios de ${fmtMes(mes)} borrados (${enMes.size} ${enMes.size === 1 ? "clase" : "clases"}). Los alumnos y sus pagos no se modificaron.` }]);
+  };
+
+  /* ---- Deshacer (historial global de hasta 15 cambios) ---- */
+  const deshacerClick = () => {
+    if (!deshacer()) return;
+    setConfirmar(null); setConfirmarBorrar(false); setExtraPend(null);
+    setAvisos([{ tipo: "info", texto: "↩️ Último cambio deshecho." }]);
+  };
+
+  /* ---- Acciones sobre una clase ---- */
+  const quitar = c => {
+    if (c.recuperadaPor && !confirm("Esta clase tiene una recuperación agendada. ¿Quitar ambas?")) return;
+    set({ clases: quitarClase(clases, c.id) });
+  };
+
+  // Marcar ausencia: si cae en la última semana (y hay cupo de arrastre), queda recuperable solo el mes siguiente
+  const setEstado = (c, estado) => {
+    if (c.tipo === "regular" && estado !== "ausente" && c.recuperadaPor) {
+      setAvisos([{ tipo: "warn", texto: "Quita primero la recuperación agendada antes de cambiar esta ausencia." }]);
+      return;
+    }
+    if (c.tipo === "regular" && estado === "ausente") {
+      const recuperable = esRecuperable(c, data.alumnos);
+      const ultima = esUltimaSemana(c.fecha);
+      const otras = arrastresDe(clases, c.alumnoId, mesDeFecha(c.fecha)).filter(x => x.id !== c.id).length;
+      const arr = recuperable && ultima && otras < MAX_REC;
+      set({ clases: clases.map(x => x.id === c.id ? { ...x, estado, arrastre: arr } : x) });
+      if (!recuperable) setAvisos([{ tipo: "info", texto: "Ausencia en una clase de Reeducación: no pasa a Recuperaciones. Reagéndala manualmente." }]);
+      else if (arr) setAvisos([{ tipo: "info", texto: textoArrastre(c) }]);
+      else if (ultima) setAvisos([{ tipo: "warn", texto: `Este alumno ya tiene ${MAX_REC} ausencias arrastradas en ${fmtMes(mesDeFecha(c.fecha))}. Solo podrá recuperarse en ese mismo mes.` }]);
+      else setAvisos([]);
+      return;
+    }
+    set({ clases: clases.map(x => x.id === c.id ? { ...x, estado, arrastre: false } : x) });
+    setAvisos([]);
+  };
+
+  const btnMini = "px-2.5 py-1 rounded-lg text-xs font-medium transition";
+
+  // En alumnos "Pilates/Reeducación" se muestra la actividad elegida para ese turno
+  const tagAct = c => { const al = alumnoDe(c.alumnoId); return al?.materia === MATERIA_MIXTA && actividadDe(c, al) ? ` · ${actividadDe(c, al)}` : ""; };
+
+  const chip = c => (
+    <div key={c.id} className={`flex items-center justify-between gap-1 text-xs px-2 py-1 rounded-md border ${colorDe(c.alumnoId)} ${c.estado === "ausente" ? "line-through opacity-60" : ""}`}>
+      <span className="truncate font-medium">{nombreDe(c.alumnoId)}{tagAct(c)}{c.tipo === "recuperacion" ? " 🔁" : ""}{c.arrastre ? " ↪" : ""}</span>
+      <button onClick={e => { e.stopPropagation(); quitar(c); }} className="opacity-50 hover:opacity-100 leading-none" title="Quitar">✕</button>
+    </div>
+  );
+
+  const mini = c => (
+    <div key={c.id} className={`text-[11px] leading-tight truncate px-1.5 py-1 rounded border ${colorDe(c.alumnoId)} ${c.estado === "ausente" ? "line-through opacity-60" : ""}`}>
+      <span className="font-semibold">{pad(c.hora)}</span> {nombreDe(c.alumnoId)}{tagAct(c)}{c.tipo === "recuperacion" ? " 🔁" : ""}{c.estado === "asistio" ? " ✓" : ""}
+    </div>
+  );
+
+  /* ---- Vista mensual ---- */
+  const renderMes = () => {
+    const [y, m] = mes.split("-").map(Number);
+    const offset = (new Date(y, m - 1, 1).getDay() + 6) % 7;
+    const celdas = [...Array(offset).fill(null), ...diasDelMes(mes)];
+    while (celdas.length % 7 !== 0) celdas.push(null);
+    return (
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 overflow-x-auto scroll-thin">
+        <div className="min-w-[640px] grid grid-cols-7 gap-px bg-slate-200 rounded-xl overflow-hidden">
+          {DIAS_CORTOS.map(d => <div key={d} className="bg-slate-50 py-2 text-center text-xs font-semibold text-slate-600">{d}</div>)}
+          {celdas.map((f, i) => {
+            if (!f) return <div key={"v" + i} className="bg-slate-50 min-h-[96px]" />;
+            const lista = delDia(f);
+            const esHoy = f === hoyK();
+            return (
+              <div key={f} onClick={() => setBorr({ fecha: f, vista: "dia" })}
+                className="bg-white min-h-[96px] p-1.5 cursor-pointer hover:bg-indigo-50/60 transition">
+                <p className={`text-xs font-semibold mb-1 ${esHoy ? "text-indigo-600" : "text-slate-500"}`}>
+                  {esHoy ? <span className="inline-block px-1.5 rounded-full bg-indigo-600 text-white">{parseF(f).getDate()}</span> : parseF(f).getDate()}
+                </p>
+                <div className="space-y-0.5">
+                  {lista.slice(0, 3).map(mini)}
+                  {lista.length > 3 && <p className="text-[11px] text-slate-400 pl-1">+{lista.length - 3} más</p>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <p className="text-xs text-slate-400 mt-3">Toca un día para ver su detalle. 🔁 = recuperación · ✓ = asistió · tachado = ausente · ↪ = arrastrada al mes siguiente.</p>
+      </div>
+    );
+  };
+
+  /* ---- Vista semanal ---- */
+  const renderSemana = () => (
+    <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 overflow-x-auto scroll-thin">
+      <div className="min-w-[720px] grid grid-cols-[64px_repeat(7,minmax(0,1fr))] gap-px bg-slate-200 rounded-xl overflow-hidden">
+        <div className="bg-slate-50" />
+        {semana.map((f, i) => (
+          <div key={f} onClick={() => setBorr({ fecha: f })}
+            className={`bg-slate-50 py-2 text-center text-sm font-semibold cursor-pointer ${f === hoyK() ? "text-indigo-600" : "text-slate-600"}`}>
+            {DIAS_CORTOS[i]} <span className="text-xs font-normal text-slate-400">{parseF(f).getDate()}</span>
+          </div>
+        ))}
+        {HORAS.map(h => (
+          <React.Fragment key={h}>
+            <div className="bg-slate-50 text-xs text-slate-500 flex items-start justify-center pt-2">{pad(h)}:00</div>
+            {semana.map(f => {
+              const bl = clasesEn(f, h);
+              return (
+                <div key={f} onClick={() => setBorr({ fecha: f, hora: h })}
+                  className={`bg-white min-h-[56px] p-1 space-y-1 cursor-pointer hover:bg-indigo-50/60 transition ${bl.length > 1 ? "ring-1 ring-inset ring-amber-300" : ""} ${hora === h && fecha === f ? "outline outline-2 outline-indigo-400 -outline-offset-2" : ""}`}>
+                  {bl.map(chip)}
+                </div>
+              );
+            })}
+          </React.Fragment>
+        ))}
+      </div>
+      <p className="text-xs text-slate-400 mt-3">Toca una celda para preseleccionar día y hora. Bordes amarillos = clases simultáneas.</p>
+    </div>
+  );
+
+  /* ---- Vista diaria ---- */
+  const renderDia = () => (
+    <div className="space-y-4">
+      <div className="flex gap-2 overflow-x-auto pb-1 scroll-thin">
+        {semana.map((f, i) => (
+          <button key={f} onClick={() => setBorr({ fecha: f })}
+            className={`shrink-0 px-3 py-2 rounded-xl text-sm font-medium border transition ${
+              f === fecha ? "bg-indigo-600 border-indigo-600 text-white shadow-sm" : "bg-white border-slate-200 text-slate-600 hover:border-indigo-300"}`}>
+            {DIAS_CORTOS[i]} {parseF(f).getDate()}
+          </button>
+        ))}
+      </div>
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm divide-y divide-slate-100">
+        {HORAS.map(h => {
+          const bl = clasesEn(fecha, h);
+          return (
+            <div key={h} onClick={() => setBorr({ hora: h })} className={`flex gap-4 p-4 cursor-pointer ${hora === h ? "bg-indigo-50/60" : ""}`}>
+              <div className="w-16 shrink-0 text-sm font-semibold text-slate-500">{pad(h)}:00</div>
+              <div className="flex-1 min-w-0">
+                {bl.length === 0
+                  ? <p className="text-sm text-slate-300 italic">Libre</p>
+                  : <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {bl.map(c => {
+                        const a = alumnoDe(c.alumnoId);
+                        return (
+                          <div key={c.id} onClick={e => e.stopPropagation()} className={`rounded-xl border px-3 py-2 space-y-2 ${colorDe(c.alumnoId)}`}>
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="font-semibold text-sm truncate">
+                                  {a?.nombre || "—"} {c.tipo === "recuperacion" && <span className="text-xs">🔁 Recuperación</span>}
+                                </p>
+                                <p className="text-xs opacity-80 truncate">{actividadDe(c, a) || a?.materia} · {a?.contacto}</p>
+                                {c.arrastre && <p className="text-[11px] font-semibold mt-0.5">↪ Última semana · recuperable en {fmtMes(mesDeFecha(c.fecha))} o {fmtMes(mesLimiteArrastre(c))}</p>}
+                              </div>
+                              <EstadoClase estado={c.estado} />
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button onClick={() => setEstado(c, "asistio")} className={`${btnMini} bg-white/80 hover:bg-white`}>Asistió</button>
+                              {c.tipo === "regular" && <button onClick={() => setEstado(c, "ausente")} className={`${btnMini} bg-white/80 hover:bg-white`}>Faltó</button>}
+                              <button onClick={() => setEstado(c, "programada")} className={`${btnMini} bg-white/80 hover:bg-white`}>Programada</button>
+                              <button onClick={() => quitar(c)} className={`${btnMini} bg-white/80 text-rose-600 hover:bg-white`}>Quitar</button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const pendienteVisible = !!extraPend;
+
+  return (
+    <div className="space-y-6">
+      {/* Asignación */}
+      <section className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-4">
+        <div>
+          <h2 className="text-lg font-semibold">Asignar clase</h2>
+          <p className="text-sm text-slate-500">Elige alumno, fecha y hora. Puedes asignar a esa fecha o a todo el mes.</p>
+        </div>
+        {data.alumnos.length === 0 ? (
+          <p className="text-sm text-slate-500">Primero agrega alumnos en la pestaña Alumnos.</p>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[2fr_1.2fr_1.4fr] gap-3 items-end">
+              <div className="text-sm font-medium text-slate-600">
+                <span>Alumno</span>
+                <div className="relative mt-1">
+                  <input type="text" autoComplete="off" aria-label="Buscar alumno" placeholder="Escribe el nombre del alumno…"
+                    value={alSel && !listaAl ? `${alSel.nombre} · ${alSel.materia}` : busqAl}
+                    onFocus={() => { setListaAl(true); setBusqAl(""); }}
+                    onChange={e => { setBusqAl(e.target.value); setListaAl(true); }}
+                    onBlur={() => setListaAl(false)}
+                    onKeyDown={e => {
+                      if (e.key === "Enter") { e.preventDefault(); if (listaAl && coincidencias.length) elegirAlumno(coincidencias[0]); }
+                      else if (e.key === "Escape") setListaAl(false);
+                    }}
+                    className={selectCls + " pr-9 font-normal"} />
+                  {(alumnoId || busqAl) && (
+                    <button type="button" onMouseDown={e => e.preventDefault()} onClick={limpiarAlumno} title="Quitar alumno" aria-label="Quitar alumno"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 leading-none">✕</button>
+                  )}
+                  {listaAl && (
+                    <ul className="absolute z-20 left-0 right-0 mt-1 max-h-56 overflow-auto rounded-xl border border-slate-200 bg-white shadow-lg divide-y divide-slate-100">
+                      {coincidencias.length === 0 && <li className="px-3 py-2 text-sm font-normal text-slate-400 italic">Ningún alumno coincide.</li>}
+                      {coincidencias.map(a => (
+                        <li key={a.id}>
+                          <button type="button" onMouseDown={e => e.preventDefault()} onClick={() => elegirAlumno(a)}
+                            className={`w-full text-left px-3 py-2 text-sm font-normal hover:bg-indigo-50 ${a.id === alumnoId ? "bg-indigo-50 text-indigo-700" : "text-slate-700"}`}>
+                            {a.nombre} <span className="text-slate-400">· {a.materia}</span>{!esActivo(a) && <span className="ml-1 text-[11px] text-rose-500">· Dado de baja</span>}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+              <label className="text-sm font-medium text-slate-600">Fecha
+                <input type="date" value={fecha} onChange={e => e.target.value && setBorr({ fecha: e.target.value })} className={selectCls + " mt-1"} />
+              </label>
+              <label className="text-sm font-medium text-slate-600">Hora
+                <select value={hora ?? ""} onChange={e => setBorr({ hora: e.target.value === "" ? null : +e.target.value })} className={selectCls + " mt-1"}>
+                  <option value="">Elige hora…</option>
+                  {HORAS.map(h => <option key={h} value={h}>{pad(h)}:00 – {pad(h + 1)}:00</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button onClick={asignarFecha} className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm">Asignar a esta fecha</button>
+              <button onClick={asignarMes} className="px-5 py-2.5 rounded-xl text-sm font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100">📆 Asignar todo el mes ({DIAS[dia]})</button>
+              {pendienteVisible && (
+                <button onClick={sumarExtraClick} className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-amber-500 hover:bg-amber-600 shadow-sm">sumar extra</button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
+              <button onClick={copiarHorario} className="px-3.5 py-2 rounded-xl text-sm font-medium bg-slate-100 text-slate-700 hover:bg-slate-200">📋 Copiar horario de {fmtMes(mes)}</button>
+              <button onClick={pegarHorario} disabled={!copia}
+                className="px-3.5 py-2 rounded-xl text-sm font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed">
+                📥 Pegar en {fmtMes(mes)}{copia ? ` (${copia.slots.length})` : ""}
+              </button>
+              <button onClick={replicarSiguiente} className="px-3.5 py-2 rounded-xl text-sm font-medium bg-emerald-50 text-emerald-700 hover:bg-emerald-100">
+                ⏭️ Replicar en {fmtMes(shiftMes(mes, 1))}
+              </button>
+              <button onClick={pedirBorrarMes} className="px-3.5 py-2 rounded-xl text-sm font-medium bg-rose-50 text-rose-600 hover:bg-rose-100">
+                🗑️ Borrar horarios de {fmtMes(mes)}
+              </button>
+              <button onClick={deshacerClick} disabled={!pasos} title={pasos ? "Deshace el último cambio de la agenda" : "No hay cambios para deshacer"}
+                className="px-3.5 py-2 rounded-xl text-sm font-medium bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-slate-100">
+                ↩️ Deshacer{pasos ? ` (${pasos})` : ""}
+              </button>
+            </div>
+            {copia && <p className="text-xs text-slate-400">Copiado de {fmtMes(copia.mes)}: grilla de alumnos activos (cada clase en su misma posición del mes), sin marcas de ausencia ni recuperaciones.</p>}
+            {confirmar && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3">
+                <p className="text-sm text-amber-800">{fmtMes(confirmar.mkDest)} ya tiene horarios cargados. ¿Sobrescribirlos?</p>
+                <div className="flex gap-2">
+                  <button onClick={() => aplicarHorarios(confirmar.slots, confirmar.mkDest, true)} className="px-4 py-2 rounded-xl text-sm font-semibold text-white bg-amber-500 hover:bg-amber-600">Sí</button>
+                  <button onClick={() => setConfirmar(null)} className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50">No</button>
+                </div>
+              </div>
+            )}
+            {confirmarBorrar && (
+              <div className="rounded-xl border border-rose-300 bg-rose-50 p-4 space-y-3">
+                <p className="text-sm text-rose-800">¿Borrar todos los horarios de {fmtMes(mes)}? Los alumnos y sus pagos no se modifican.{filtroActivo && " Ojo: se borran los horarios de todos los alumnos, no solo los del filtro."}</p>
+                <div className="flex gap-2">
+                  <button onClick={borrarMes} className="px-4 py-2 rounded-xl text-sm font-semibold text-white bg-rose-500 hover:bg-rose-600">Sí</button>
+                  <button onClick={() => setConfirmarBorrar(false)} className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50">No</button>
+                </div>
+              </div>
+            )}
+            <Avisos items={avisos} />
+          </>
+        )}
+      </section>
+
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <button onClick={() => mover(-1)} className="w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-50">‹</button>
+          <h2 className="text-lg font-semibold min-w-[12rem] text-center capitalize">{titulo}</h2>
+          <button onClick={() => mover(1)} className="w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-50">›</button>
+          <button onClick={() => setBorr({ fecha: hoyK() })} className="ml-1 px-3 py-2 rounded-xl text-sm bg-slate-100 hover:bg-slate-200">Hoy</button>
+        </div>
+        <div className="flex bg-slate-100 rounded-xl p-1 self-start">
+          {[["dia","Día"],["semana","Semana"],["mes","Mes"]].map(([v, l]) => (
+            <button key={v} onClick={() => setBorr({ vista: v })}
+              className={`px-4 py-1.5 rounded-lg text-sm font-medium transition ${vista === v ? "bg-white shadow-sm text-indigo-600" : "text-slate-500"}`}>{l}</button>
+          ))}
+        </div>
+      </div>
+
+      {/* Filtro por alumno (solo afecta lo que se ve) */}
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+        <div className="relative flex-1 sm:max-w-sm">
+          <input value={qFiltro} onChange={e => setBorr({ q: e.target.value })} placeholder="Filtrar agenda por alumno..." aria-label="Filtrar agenda por alumno"
+            className="w-full rounded-xl border border-slate-200 bg-white pl-3 pr-9 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400" />
+          {filtroActivo && (
+            <button type="button" onClick={() => setBorr({ q: "" })} title="Quitar filtro" aria-label="Quitar filtro"
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 leading-none">✕</button>
+          )}
+        </div>
+        {filtroActivo && (
+          <>
+            <button type="button" onClick={() => setBorr({ q: "" })} className="px-3 py-2 rounded-xl text-sm font-medium bg-slate-100 text-slate-700 hover:bg-slate-200">Quitar filtro</button>
+            <span className="text-xs text-slate-500">
+              {idsFiltro.size === 0
+                ? "Ningún alumno coincide con la búsqueda."
+                : `Mostrando solo ${[...idsFiltro].map(id => alumnoDe(id)?.nombre).join(", ")} · ${clases.filter(c => mesDeFecha(c.fecha) === mes && visible(c)).length} ${clases.filter(c => mesDeFecha(c.fecha) === mes && visible(c)).length === 1 ? "clase" : "clases"} en ${fmtMes(mes)}`}
+            </span>
+          </>
+        )}
+      </div>
+
+      {vista === "mes" && renderMes()}
+      {vista === "semana" && renderSemana()}
+      {vista === "dia" && renderDia()}
+
+      {modalAct && (
+        <div className="fixed inset-0 z-30 bg-slate-900/40 grid place-items-center p-4" onClick={() => setModalAct(null)}>
+          <div role="dialog" aria-modal="true" onClick={e => e.stopPropagation()} className="w-full max-w-sm bg-white rounded-2xl shadow-xl p-5 space-y-4">
+            <p className="font-semibold">¿Agendarlo como clase de Pilates o Reeducación?</p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button onClick={() => elegirActividad("Pilates")} className="flex-1 px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700">Pilates</button>
+              <button onClick={() => elegirActividad("Reeducación")} className="flex-1 px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700">Reeducación</button>
+              <button onClick={() => setModalAct(null)} className="flex-1 px-4 py-2.5 rounded-xl text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============ 4. Recuperar clases ============ */
+function RecuperarTab({ data, set, borr, setBorr, resetBorr }) {
+  const { alumnoId, origenId, fecha, hora } = borr;
+  const [avisos, setAvisos] = useState([]);
+  const [extraPend, setExtraPend] = useState(null);
+  // Bloque de cupos por alumno: se puede minimizar (se recuerda al cambiar de sección) y filtrar por nombre
+  const [cuposAbierto, setCuposAbierto] = useState(() => { try { return sessionStorage.getItem("clasespro-cupos-abierto") !== "0"; } catch (e) { return true; } });
+  const [qCupos, setQCupos] = useState("");
+  useEffect(() => { try { sessionStorage.setItem("clasespro-cupos-abierto", cuposAbierto ? "1" : "0"); } catch (e) {} }, [cuposAbierto]);
+
+  const clases = data.clases;
+  const alumnoDe = id => data.alumnos.find(a => a.id === id);
+  const pendientes = pendientesDe(clases, data.alumnos).sort((a, b) => a.fecha.localeCompare(b.fecha));
+  const pendDeSel = pendientes.filter(c => c.alumnoId === alumnoId);
+  const origen = pendDeSel.find(c => c.id === origenId) || null;
+  const mesRec = mesDeFecha(fecha);
+  const cupo = cupoRec(clases, alumnoId, mesRec);
+  // Si la ausencia es de última semana y se recupera en el mes siguiente, usa el cupo de arrastre
+  const diferida = !!origen && !!origen.arrastre && mesRec !== mesDeFecha(origen.fecha);
+  const disponible = origen ? (diferida ? cupo.arr : cupo.base) : 0;
+  const fechaOk = !origen || !origen.arrastre || [mesDeFecha(origen.fecha), mesLimiteArrastre(origen)].includes(mesRec);
+  const pendienteVisible = extraPend && extraPend.alumnoId === alumnoId;
+  const recuperaciones = clases
+    .filter(c => c.tipo === "recuperacion")
+    .sort((a, b) => a.fecha.localeCompare(b.fecha) || a.hora - b.hora);
+
+  const err = t => setAvisos([{ tipo: "error", texto: t }]);
+
+  // Cupos por alumno: resumen (visible aun minimizado) y lista filtrada por nombre (sin distinguir tildes ni mayúsculas)
+  const norm = t => (t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const filasCupo = data.alumnos.map(a => ({ a, cu: cupoRec(clases, a.id, mesRec) }));
+  const conCupo = filasCupo.filter(({ cu }) => cu.base + cu.arr > 0).length;
+  const visiblesCupo = filasCupo.filter(({ a }) => norm(a.nombre).includes(norm(qCupos.trim())));
+
+  // Al elegir una ausencia de última semana, la fecha solo se ajusta si cae fuera de los dos meses válidos
+  const seleccionar = c => {
+    setAvisos([]); setExtraPend(null);
+    const validos = c.arrastre ? [mesDeFecha(c.fecha), mesLimiteArrastre(c)] : null;
+    const nuevaFecha = !validos || validos.includes(mesRec) ? fecha : diasDelMes(validos[0])[0];
+    setBorr({ alumnoId: c.alumnoId, origenId: c.id, fecha: nuevaFecha });
+  };
+
+  // Guarda la recuperación, la vincula con su ausencia y descuenta 1 del cupo correspondiente
+  const guardarRec = r => {
+    const rec = r.nuevas[0];
+    set({ clases: vincularOrigen(r.clases, origenId, rec.id) });
+    const restBase = cupo.base - (diferida ? 0 : 1);
+    const restArr = cupo.arr - (diferida ? 1 : 0);
+    setAvisos([{ tipo: "ok", texto: `✔ Recuperación agendada. Le quedan ${restBase} base y ${restArr} de arrastre en ${fmtMes(mesRec)}.` }]);
+    setExtraPend(null);
+    resetBorr();
+  };
+
+  const agendar = () => {
+    setAvisos([]); setExtraPend(null);
+    if (!alumnoId) return err("Selecciona un alumno.");
+    if (!origen) return err("Selecciona una ausencia pendiente de este alumno.");
+    if (!fechaOk) return err(`Esta ausencia de la última semana solo puede recuperarse en ${fmtMes(mesDeFecha(origen.fecha))} o en ${fmtMes(mesLimiteArrastre(origen))}.`);
+    if (hora == null) return err("Elige una hora para la recuperación.");
+    if (disponible <= 0) return err(diferida ? "No le quedan recuperaciones de arrastre en este mes." : `Este alumno ya usó sus ${MAX_REC} recuperaciones de ${fmtMes(mesRec)}.`);
+    const r = agendarSeguro(clases, { alumnoId, fechas: [fecha], hora, tipo: "recuperacion", origenId, actividad: actividadDe(origen, alumnoDe(alumnoId)) });
+    if (r.nuevas.length) return guardarRec(r);
+    if (r.llenos.length) return setAvisos([{ tipo: "error", texto: "horario lleno (6 alumnos)" }]);
+    if (r.completos.length) {
+      setAvisos([{ tipo: "warn", texto: "Ese turno está completo" }]);
+      setExtraPend({ alumnoId, items: r.completos, tipo: "recuperacion", origenId });
+      return;
+    }
+    setAvisos([{ tipo: "info", texto: "Ese alumno ya tiene una clase en esa fecha y hora." }]);
+  };
+
+  const sumarExtraRec = () => {
+    if (!extraPend) return;
+    if (disponible <= 0) { err("Sin recuperaciones disponibles para esta ausencia."); setExtraPend(null); return; }
+    const r = sumarExtra(clases, extraPend);
+    if (r.nuevas.length) guardarRec(r);
+    else setAvisos([{ tipo: "error", texto: "horario lleno (6 alumnos)" }]);
+    setExtraPend(null);
+  };
+
+  const cancelar = () => { resetBorr(); setAvisos([]); setExtraPend(null); };
+
+  const eliminarRec = c => {
+    if (!confirm("¿Quitar esta recuperación? La ausencia original volverá a la lista de pendientes.")) return;
+    set({ clases: quitarClase(clases, c.id) });
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Contadores por alumno (minimizable y con buscador) */}
+      <section className="bg-white rounded-2xl border border-slate-200 shadow-sm">
+        <button type="button" onClick={() => setCuposAbierto(v => !v)} aria-expanded={cuposAbierto}
+          className="w-full flex items-center gap-3 p-4 sm:p-5 text-left rounded-2xl hover:bg-slate-50 transition">
+          <span className={`w-7 h-7 shrink-0 grid place-items-center rounded-lg bg-slate-100 text-slate-600 text-xs transition-transform ${cuposAbierto ? "rotate-90" : ""}`}>▶</span>
+          <span className="flex-1 min-w-0">
+            <span className="block text-lg font-semibold">Recuperaciones de {fmtMes(mesRec)}</span>
+            <span className="block text-sm text-slate-500">
+              {data.alumnos.length === 0 ? "Aún no hay alumnos." : `${conCupo} de ${data.alumnos.length} ${data.alumnos.length === 1 ? "alumno con cupo" : "alumnos con cupo"}`}
+            </span>
+          </span>
+          <span className="shrink-0 text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600">{cuposAbierto ? "Minimizar" : "Mostrar"}</span>
+        </button>
+
+        {cuposAbierto && (
+          <div className="px-4 sm:px-5 pb-5 space-y-4 border-t border-slate-100 pt-4">
+            <p className="text-sm text-slate-500">Máximo {MAX_REC} recuperaciones por alumno y mes. Las ausencias de la última semana laboral pueden recuperarse ese mismo mes o pasarse al mes siguiente sin restar de sus 2.</p>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+              <div className="relative flex-1 sm:max-w-sm">
+                <input value={qCupos} onChange={e => setQCupos(e.target.value)} placeholder="Buscar alumno por nombre..." aria-label="Buscar alumno"
+                  className="w-full rounded-xl border border-slate-200 bg-white pl-3 pr-9 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400" />
+                {qCupos && (
+                  <button type="button" onClick={() => setQCupos("")} title="Limpiar búsqueda" aria-label="Limpiar búsqueda"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 leading-none">✕</button>
+                )}
+              </div>
+              {qCupos && (
+                <>
+                  <button type="button" onClick={() => setQCupos("")} className="px-3 py-2 rounded-xl text-sm font-medium bg-slate-100 text-slate-700 hover:bg-slate-200">Limpiar</button>
+                  <span className="text-xs text-slate-400">{visiblesCupo.length} de {data.alumnos.length}</span>
+                </>
+              )}
+            </div>
+            {data.alumnos.length > 0 && visiblesCupo.length === 0 && <p className="text-sm text-slate-400 italic">Ningún alumno coincide con la búsqueda.</p>}
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+              {visiblesCupo.map(({ a, cu }) => {
+                const tot = cu.base + cu.arr;
+                const pend = pendientes.filter(c => c.alumnoId === a.id).length;
+                return (
+                  <div key={a.id} className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 flex items-center gap-4">
+                    <div className="flex-1 min-w-0">
+                      <p className="font-semibold truncate">{a.nombre}</p>
+                      <p className="text-xs text-slate-500">{pend} {pend === 1 ? "ausencia pendiente" : "ausencias pendientes"}</p>
+                    </div>
+                    <div className="flex gap-1" title={`${cu.base} de ${MAX_REC} base · ${cu.arr} de arrastre`}>
+                      {Array.from({ length: MAX_REC }, (_, i) => (
+                        <span key={"b" + i} className={`w-3 h-3 rounded-full ${i < cu.base ? "bg-emerald-500" : "bg-slate-300"}`} />
+                      ))}
+                      {Array.from({ length: cu.arrTotal }, (_, i) => (
+                        <span key={"a" + i} className={`w-3 h-3 rounded-full ring-1 ring-amber-400 ${i < cu.arr ? "bg-amber-400" : "bg-white"}`} />
+                      ))}
+                    </div>
+                    <span className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap ${tot > 0 ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
+                      {tot > 0 ? `Quedan ${tot}` : "Sin cupo"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Pendientes */}
+        <section className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
+          <h3 className="font-semibold mb-1">Pendientes de recuperar</h3>
+          <p className="text-sm text-slate-500 mb-4">Las ausencias marcadas en la Agenda aparecen aquí.</p>
+          {pendientes.length === 0 && <p className="text-sm text-slate-400 italic">No hay clases pendientes de recuperar. ✨</p>}
+          <div className="space-y-2">
+            {pendientes.map(c => {
+              const a = alumnoDe(c.alumnoId);
+              const activa = c.id === origenId;
+              return (
+                <div key={c.id} className={`flex items-center justify-between gap-3 rounded-xl border p-3 ${activa ? "border-indigo-400 bg-indigo-50" : "border-slate-200"}`}>
+                  <div className="min-w-0">
+                    <p className="font-medium text-sm truncate">{a?.nombre || "—"} · {actividadDe(c, a) || a?.materia}</p>
+                    <p className="text-xs text-slate-500">Faltó: {fmtFecha(c.fecha)} · {pad(c.hora)}:00</p>
+                    {c.arrastre && <p className="text-[11px] font-semibold text-amber-700 mt-0.5">↪ Última semana · recuperable en {fmtMes(mesDeFecha(c.fecha))} o {fmtMes(mesLimiteArrastre(c))}</p>}
+                  </div>
+                  <button onClick={() => seleccionar(c)} className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700">Recuperar</button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Agendar */}
+        <section className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-4">
+          <h3 className="font-semibold">Agendar recuperación</h3>
+          {data.alumnos.length === 0 ? (
+            <p className="text-sm text-slate-500">Primero agrega alumnos.</p>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="text-sm font-medium text-slate-600">Alumno
+                  <select value={alumnoId} onChange={e => { setBorr({ alumnoId: e.target.value, origenId: "" }); setExtraPend(null); setAvisos([]); }} className={selectCls + " mt-1"}>
+                    <option value="">Selecciona…</option>
+                    {data.alumnos.map(a => <option key={a.id} value={a.id}>{a.nombre}</option>)}
+                  </select>
+                </label>
+                <label className="text-sm font-medium text-slate-600">Ausencia a recuperar
+                  <select value={origenId} onChange={e => { const c = pendDeSel.find(x => x.id === e.target.value); if (c) seleccionar(c); else setBorr({ origenId: "" }); }} className={selectCls + " mt-1"} disabled={!pendDeSel.length}>
+                    <option value="">{pendDeSel.length ? "Selecciona…" : "Sin pendientes"}</option>
+                    {pendDeSel.map(c => <option key={c.id} value={c.id}>{c.arrastre ? "↪ " : ""}Faltó {fmtFecha(c.fecha)} · {pad(c.hora)}:00</option>)}
+                  </select>
+                </label>
+                <label className="text-sm font-medium text-slate-600">Fecha de la recuperación
+                  <input type="date" value={fecha} onChange={e => e.target.value && setBorr({ fecha: e.target.value })} className={selectCls + " mt-1"} />
+                </label>
+                <label className="text-sm font-medium text-slate-600">Hora
+                  <select value={hora ?? ""} onChange={e => setBorr({ hora: e.target.value === "" ? null : +e.target.value })} className={selectCls + " mt-1"}>
+                    <option value="">Elige hora…</option>
+                    {HORAS.map(h => <option key={h} value={h}>{pad(h)}:00 – {pad(h + 1)}:00</option>)}
+                  </select>
+                </label>
+              </div>
+
+              {origen?.arrastre && diferida && <p className="text-sm rounded-xl px-3 py-2 bg-emerald-50 text-emerald-700">Recuperación diferida: no resta de sus {MAX_REC} de {fmtMes(mesRec)}.</p>}
+              {origen?.arrastre && (
+                <p className="text-sm rounded-xl px-3 py-2 bg-amber-50 text-amber-700">{textoArrastre(origen)}</p>
+              )}
+
+              {alumnoId && (
+                <div className={`text-sm rounded-xl px-3 py-2 ${cupo.base + cupo.arr > 0 ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
+                  Recuperaciones en {fmtMes(mesRec)} para {alumnoDe(alumnoId)?.nombre}: <strong>{cupo.base} de {MAX_REC}</strong>
+                  {cupo.arrTotal > 0 && <> · arrastre: <strong>{cupo.arr}</strong></>}
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <button onClick={agendar} className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm">Agendar recuperación</button>
+                {pendienteVisible && (
+                  <button onClick={sumarExtraRec} className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-amber-500 hover:bg-amber-600 shadow-sm">sumar extra</button>
+                )}
+                <button onClick={cancelar} className="px-5 py-2.5 rounded-xl text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200">Cancelar</button>
+              </div>
+              <Avisos items={avisos} />
+            </>
+          )}
+        </section>
+      </div>
+
+      {/* Recuperaciones agendadas */}
+      <section className="bg-white rounded-2xl border border-slate-200 shadow-sm divide-y divide-slate-100">
+        <div className="p-5">
+          <h3 className="font-semibold">Recuperaciones agendadas</h3>
+        </div>
+        {recuperaciones.length === 0 && <p className="px-5 pb-5 text-sm text-slate-400 italic">Todavía no hay recuperaciones.</p>}
+        {recuperaciones.map(c => {
+          const a = alumnoDe(c.alumnoId);
+          const orig = clases.find(x => x.id === c.origenId);
+          return (
+            <div key={c.id} className="p-4 px-5 flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex-1 min-w-0">
+                <p className="font-medium text-sm">🔁 {a?.nombre || "—"} · {fmtFecha(c.fecha)} · {pad(c.hora)}:00</p>
+                <p className="text-xs text-slate-500">Recupera la ausencia del {orig ? fmtFecha(orig.fecha) : "—"}{orig?.arrastre ? " (última semana)" : ""}</p>
+              </div>
+              <EstadoClase estado={c.estado} />
+              <button onClick={() => eliminarRec(c)} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-50 text-rose-600 hover:bg-rose-100">Quitar</button>
+            </div>
+          );
+        })}
+      </section>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
